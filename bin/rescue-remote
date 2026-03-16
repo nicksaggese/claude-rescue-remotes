@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# rescue-remote: Extract context from a dead Claude Code session and inject it
+# into a new remote-control session via CLAUDE.md + context file.
+#
+# Usage: rescue-remote <repo-dir> [session-name]
+
+REPO_DIR="${1:?Usage: rescue-remote <repo-dir> [session-name]}"
+SESSION_NAME="${2:-rescued session}"
+
+REPO_DIR="$(cd "$REPO_DIR" && pwd)"
+
+# Claude Code stores sessions under ~/.claude/projects/-<encoded-path>/
+# where the path has all non-alphanumeric chars replaced with -
+ENCODED_PATH=$(echo "$REPO_DIR" | sed 's|^/||; s|[^a-zA-Z0-9]|-|g')
+SESSIONS_DIR="$HOME/.claude/projects/-${ENCODED_PATH}"
+
+if [ ! -d "$SESSIONS_DIR" ]; then
+  echo "ERROR: No session directory found at $SESSIONS_DIR"
+  echo ""
+  echo "Similar project directories:"
+  find "$HOME/.claude/projects" -maxdepth 1 -type d -name "*$(basename "$REPO_DIR")*" 2>/dev/null || true
+  exit 1
+fi
+
+# Find the most recent session JSONL (cross-platform)
+if [[ "$OSTYPE" == "darwin"* ]]; then
+  LATEST_SESSION=$(find "$SESSIONS_DIR" -maxdepth 1 -name "*.jsonl" -print0 | xargs -0 ls -t 2>/dev/null | head -1)
+  SESSION_DATE=$(stat -f '%Sm' -t '%Y-%m-%d %H:%M' "$LATEST_SESSION" 2>/dev/null || echo "unknown")
+else
+  LATEST_SESSION=$(find "$SESSIONS_DIR" -maxdepth 1 -name "*.jsonl" -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2-)
+  SESSION_DATE=$(stat -c '%y' "$LATEST_SESSION" 2>/dev/null | cut -d'.' -f1 || echo "unknown")
+fi
+
+if [ -z "$LATEST_SESSION" ]; then
+  echo "ERROR: No session files found in $SESSIONS_DIR"
+  exit 1
+fi
+
+SESSION_ID=$(basename "$LATEST_SESSION" .jsonl)
+echo "Found session: $SESSION_ID"
+echo "Last modified: $SESSION_DATE"
+echo "Extracting context..."
+
+# Extract conversation context from the session JSONL
+CONTEXT_FILE="$REPO_DIR/.claude/previous-session.md"
+mkdir -p "$REPO_DIR/.claude"
+
+_RESCUE_SESSION_PATH="$LATEST_SESSION" python3 << 'PYEOF' > "$CONTEXT_FILE"
+import json, os
+
+session_path = os.environ["_RESCUE_SESSION_PATH"]
+lines = []
+lines.append("# Previous Session Context\n")
+lines.append(f"Session ID: `{os.path.basename(session_path).replace('.jsonl', '')}`\n")
+
+with open(session_path) as f:
+    for line in f:
+        try:
+            msg = json.loads(line)
+            role = msg.get("type", "")
+
+            if role == "human":
+                content = msg.get("message", {}).get("content", "")
+                if isinstance(content, list):
+                    for block in content:
+                        if isinstance(block, dict) and block.get("type") == "text":
+                            text = block["text"].strip()
+                            if text and len(text) > 20 and not text.startswith("<"):
+                                lines.append(f"### User\n{text}\n")
+                elif isinstance(content, str) and len(content) > 20 and not content.startswith("<"):
+                    lines.append(f"### User\n{content}\n")
+
+            elif role == "assistant":
+                content = msg.get("message", {}).get("content", [])
+                for block in (content if isinstance(content, list) else []):
+                    if isinstance(block, dict) and block.get("type") == "text":
+                        text = block["text"].strip()
+                        if len(text) > 200:
+                            lines.append(f"### Assistant\n{text}\n")
+                    elif isinstance(block, dict) and block.get("type") == "tool_use":
+                        name = block.get("name", "")
+                        inp = block.get("input", {})
+                        if name in ("Write", "Edit") and "file_path" in inp:
+                            lines.append(f"> Wrote/edited: `{inp['file_path']}`\n")
+        except Exception:
+            pass
+
+print("\n".join(lines))
+PYEOF
+
+CONTEXT_SIZE=$(wc -c < "$CONTEXT_FILE" | tr -d ' ')
+echo "Extracted ${CONTEXT_SIZE} bytes of context to .claude/previous-session.md"
+
+# Add CLAUDE.md directive so the new session reads the context file
+CLAUDE_MD="$REPO_DIR/CLAUDE.md"
+
+read -r -d '' DIRECTIVE << 'DEOF' || true
+## Resumed Session Context
+
+**Given** a new session is starting in this project,
+**when** `.claude/previous-session.md` exists,
+**then** read it first to understand the prior conversation, decisions made, and work completed — then continue from where it left off.
+
+**Given** the previous session context has been fully absorbed,
+**when** continuing the work,
+**then** check `openspec/changes/` for any in-progress plans and pick up the next unchecked task.
+DEOF
+
+if [ -f "$CLAUDE_MD" ]; then
+  if ! grep -q "previous-session.md" "$CLAUDE_MD"; then
+    printf '\n%s\n' "$DIRECTIVE" >> "$CLAUDE_MD"
+    echo "Updated CLAUDE.md with context directive"
+  else
+    echo "CLAUDE.md already has context directive"
+  fi
+else
+  echo "$DIRECTIVE" > "$CLAUDE_MD"
+  echo "Created CLAUDE.md with context directive"
+fi
+
+echo ""
+echo "=== Launching remote-control ==="
+echo "  Name: $SESSION_NAME"
+echo "  Dir:  $REPO_DIR"
+echo "  Previous session: $SESSION_ID"
+echo ""
+
+cd "$REPO_DIR"
+exec claude remote-control \
+  --spawn worktree \
+  --capacity 1 \
+  --name "$SESSION_NAME"
