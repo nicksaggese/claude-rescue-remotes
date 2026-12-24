@@ -61,7 +61,7 @@ with open(session_path) as f:
             msg = json.loads(line)
             role = msg.get("type", "")
 
-            if role == "human":
+            if role in ("user", "human"):  # "human" in old session files
                 content = msg.get("message", {}).get("content", "")
                 if isinstance(content, list):
                     for block in content:
